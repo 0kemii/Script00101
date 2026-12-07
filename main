@@ -1,1 +1,250 @@
+print("Initialize")
+local Players = game:GetService("Players")
+local Local = Players.LocalPlayer
+local Backpack = Local:WaitForChild("Backpack")
 
+local LocalPlot = game:GetService("Workspace").Plots:FindFirstChild(Local:GetAttribute("PlotName"))
+local EggsPlaced = #LocalPlot.Eggs:GetChildren()
+local MaxEggs = Local:GetAttribute("FemCount")
+
+local Settings = { AutoFarmToggle = false, AutoGift = false, SelectedItem = nil, SavedItem = nil, AutoPlaceEggs = false }
+local cd = true
+local running = true
+
+local UserInputService = game:GetService("UserInputService")
+local EggEvents = game:GetService("ReplicatedStorage").EggRemotes
+local ThrowEgg = EggEvents.ThrowEgg
+local Progress = EggEvents.Progress
+local PlaceEgg = EggEvents.PlaceEgg
+local ClaimGift = EggEvents.ClaimGift
+
+-- ===== Auto Throw Egg =====
+local progressConn = Progress.OnClientEvent:Connect(function(string1, bool1, bool2)
+    if string1 == "skip" and bool2 == true then
+        cd = false
+    end
+end)
+
+task.spawn(function()
+    while running do
+        task.wait(0.1)
+        if Settings.AutoFarmToggle and not cd then
+            ThrowEgg:FireServer(1, true)
+            cd = true
+        end
+    end
+end)
+
+-- ===== Backpack helpers =====
+-- Includes equipped tools (in Character) as well as Backpack contents.
+local function getBackpackItems()
+    local items, seen = {}, {}
+    local function add(tool)
+        if not tool:IsA("Tool") then return end
+        local val = tool:GetAttribute("Rarity")
+        if val == nil or tool:GetAttribute("Kind") ~= "HatchEgg" then return end      -- ignore tools with no Value attribute
+        if seen[val] then return end
+        seen[val] = true
+        table.insert(items, val)
+    end
+    for _, tool in ipairs(Backpack:GetChildren()) do add(tool) end
+    local char = Local.Character
+    if char then
+        for _, tool in ipairs(char:GetChildren()) do add(tool) end
+    end
+    table.sort(items)
+    return items
+end
+
+local function listsEqual(a, b)
+    if #a ~= #b then return false end
+    for i = 1, #a do
+        if a[i] ~= b[i] then return false end
+    end
+    return true
+end
+
+-- ===== Rayfield UI =====
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
+
+local window = Rayfield:CreateWindow({
+    name = "Hatch A Fem Script",
+    subtitle = "made by @compensated on Discord",
+    sidebarLayout = true,
+})
+
+local tab = window:CreateTab({ name = "Main", icon = 93364949241311 })
+
+tab:CreateToggle({
+    name = "Auto Throw Egg",
+    callback = function()
+        Settings.AutoFarmToggle = not Settings.AutoFarmToggle
+    end,
+})
+
+local currentItems = getBackpackItems()
+
+local itemDropdown = tab:CreateDropdown({
+    name = "Auto Place Item: ",
+    options = currentItems,
+    multiSelect = false,
+    currentOption = Settings.SavedItem,
+    callback = function(selected)
+        Settings.SelectedItem = selected
+        Settings.SavedItem = selected
+    end,
+})
+
+-- ===== Auto-refresh item list =====
+task.spawn(function()
+    while running do
+        task.wait(1)
+        local items = getBackpackItems()
+        if not listsEqual(items, currentItems) then
+            currentItems = items
+            itemDropdown:Refresh(items)
+            -- Keep the dropdown's displayed value in sync with what's saved.
+            if Settings.SavedItem and table.find(items, Settings.SavedItem) then
+                itemDropdown:Set(Settings.SavedItem, true)
+            end
+        end
+    end
+end)
+
+-- ===== Auto Claim Gift =====
+
+tab:CreateToggle({
+    name = "Auto Claim Gift",
+    callback = function()
+        Settings.AutoGift = not Settings.AutoGift
+        while Settings.AutoGift do
+            task.wait(480)
+            ClaimGift:InvokeServer()
+        end
+    end
+})
+
+-- ===== Auto Place Egg (bounded spiral + resync) =====
+local SPIRAL_SPACING    = 10     -- studs per full turn
+local SPIRAL_ANGLE_STEP = 0.9    -- radians between eggs
+local MAX_EGGS_FALLBACK = 200
+local Y_OFFSET          = 0
+local RING_RADIUS       = 60     -- max radius before the spiral wraps back in
+local MAX_SLOT          = 120    -- hard slot cap; also wraps
+
+-- Cheap live accessors
+local plotEggs = LocalPlot and LocalPlot:FindFirstChild("Eggs")
+local function eggCount()
+    return plotEggs and #plotEggs:GetChildren() or 0
+end
+local function eggCap()
+    return Local:GetAttribute("FemCount") or MAX_EGGS_FALLBACK
+end
+
+-- Bounded spiral: plain numbers, radius wraps inside RING_RADIUS.
+local TWO_PI = 2 * math.pi
+local function spiralLocal(index)
+    -- Wrap the slot so the radius can't grow forever.
+    local i = index % MAX_SLOT
+    local theta  = i * SPIRAL_ANGLE_STEP
+    local radius = SPIRAL_SPACING * theta / TWO_PI
+    -- Fold radius back into the ring so later slots don't march outward.
+    if radius > RING_RADIUS then
+        radius = RING_RADIUS - (radius % RING_RADIUS)
+    end
+    return math.cos(theta) * radius, math.sin(theta) * radius
+end
+
+-- Cached base CFrame, refreshed only if the base part changes identity.
+local cachedBase, cachedBaseCF
+local function baseCFrame()
+    local base = LocalPlot and LocalPlot:FindFirstChild("Base")
+    if base ~= cachedBase then
+        cachedBase, cachedBaseCF = base, base and base.CFrame
+    end
+    return cachedBaseCF
+end
+
+local function worldPosition(index)
+    local cf = baseCFrame()
+    if not cf then return nil end
+    local x, z = spiralLocal(index)
+    return cf:PointToWorldSpace(Vector3.new(x, Y_OFFSET, z))
+end
+
+-- nextSlot is the spiral slot we'll try next.
+-- lastCount remembers the previous eggCount so we can detect removals.
+local nextSlot  = 0
+local lastCount = 0
+
+tab:CreateToggle({
+    name = "Auto Place Egg",
+    callback = function()
+        Settings.AutoPlaceEggs = not Settings.AutoPlaceEggs
+        if Settings.AutoPlaceEggs then
+            -- Start the pattern from the current plot state.
+            nextSlot  = eggCount() % MAX_SLOT
+            lastCount = eggCount()
+        end
+    end,
+})
+
+task.spawn(function()
+    while running do
+        if not (Settings.AutoPlaceEggs and Settings.SavedItem) then
+            task.wait(0.25)
+            continue
+        end
+
+        local placed = eggCount()
+        local cap    = eggCap()
+
+        -- Detect removals / large additions and re-anchor the spiral.
+        --  * count dropped           -> eggs were removed, restart pattern
+        --  * count jumped up a lot   -> someone else placed, re-anchor
+        --  * slot ran past the ring  -> wrap explicitly
+        if placed < lastCount or placed > lastCount + 3 then
+            nextSlot = placed % MAX_SLOT
+        end
+        lastCount = placed
+
+        if placed >= cap then
+            task.wait(0.5)
+            continue
+        end
+
+        if nextSlot >= MAX_SLOT then
+            nextSlot = 0            -- wrap inside the ring instead of walking out
+        end
+
+        local pos = worldPosition(nextSlot)
+        if not pos then
+            task.wait(0.5)
+            continue
+        end
+
+        local ok = pcall(PlaceEgg.InvokeServer, PlaceEgg, Settings.SavedItem, pos)
+        if ok then
+            nextSlot += 1
+            task.wait(0.1)
+        else
+            -- Rejected (occupied slot, bad item, etc.): skip this slot and
+            -- try the next one rather than hammering the same position.
+            nextSlot += 1
+            task.wait(0.1)
+        end
+    end
+end)
+
+tab:CreateButton({
+    name = "Kill Script",
+    callback = function()
+        running = false
+        Settings.AutoFarmToggle = false
+        if progressConn then
+            progressConn:Disconnect()
+            progressConn = nil
+        end
+        window:Unload()
+    end,
+})
